@@ -2,7 +2,7 @@
 
 set -e
 
-VERSION="3.1hotfix"
+VERSION="3.3"
 
 SCRIPT_PATH="${BASH_SOURCE[0]:-$0}"
 
@@ -719,8 +719,12 @@ check_status() {
     systemctl is-active nftables 2>/dev/null || true
 
     echo ""
-    echo "[nft log rule]"
-    nft list ruleset 2>/dev/null | grep -E 'log prefix|dport' || true
+    echo "[active inet filter input chain]"
+    if has_cmd nft; then
+        nft -a list chain inet filter input 2>/dev/null || echo "[INFO] Cannot read inet filter input chain."
+    else
+        echo "[INFO] nft command not found."
+    fi
 
     echo ""
     echo "[recent logs converted to ${REPORT_TZ_LABEL}]"
