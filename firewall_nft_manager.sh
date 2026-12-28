@@ -8,7 +8,8 @@
 # Main design:
 # - Normal Apply writes only the managed fragment and loads it through a
 #   temporary transaction that replaces only the managed table.
-# - The main config is preserved and receives one idempotent include for the fragment.
+# - The main config receives one idempotent include for the fragment. The exact
+#   empty image default is backed up and adopted on first Apply.
 # - Normal Apply does NOT use `flush ruleset`; it replaces only the managed table.
 # - Forward chain keeps policy drop but allows Docker published DNAT and container outbound traffic.
 # - Emergency Initialize also replaces only the managed table.
@@ -17,7 +18,7 @@
 
 set -e
 
-VERSION="3.1hotfix"
+VERSION="3.5"
 
 SCRIPT_PATH="${0:-firewall_nft_manager.sh}"
 SCRIPT_NAME="${SCRIPT_PATH##*/}"
@@ -721,34 +722,141 @@ atomic_copy() {
     mv -f -- "$tmp" "$dst" || { rm -f -- "$tmp"; return 1; }
 }
 
-# Keep the administrator's main nftables configuration intact and add exactly
-# one include for the fragment owned by this script.  Older 3.0 files were
-# generated as a complete managed configuration; when that marker is present,
-# remove only the old managed table block before adding the fragment include.
+# Recognize the exact empty nftables.conf shipped by the target VPS image.
+is_stock_default_config() {
+    awk '
+        BEGIN {
+            expected = "flush ruleset table inet filter { chain input { type filter hook input priority filter ; } chain forward { type filter hook forward priority filter ; } chain output { type filter hook output priority filter ; } }"
+        }
+        {
+            line = $0
+            sub(/#.*/, "", line)
+            gsub(/[{};]/, " & ", line)
+            count = split(line, words, /[[:space:]]+/)
+            for (i = 1; i <= count; i++) {
+                if (words[i] != "")
+                    actual = actual (actual == "" ? "" : " ") words[i]
+            }
+        }
+        END { exit actual != expected }
+    ' "$1"
+}
+
+config_has_target_table() {
+    awk -v family="$MGR_FAMILY" -v table="$MGR_TABLE" '
+        function uncomment(s, result, i, char) {
+            result = ""
+            in_string = 0
+            escaped = 0
+            for (i = 1; i <= length(s); i++) {
+                char = substr(s, i, 1)
+                if (in_string) {
+                    if (escaped) {
+                        escaped = 0
+                    } else if (char == "\\") {
+                        escaped = 1
+                    } else if (char == "\"") {
+                        in_string = 0
+                    }
+                    result = result " "
+                } else if (char == "\"") {
+                    in_string = 1
+                    result = result " "
+                } else if (char == "#") {
+                    break
+                } else {
+                    result = result char
+                }
+            }
+            return result
+        }
+        { config_text = config_text " " uncomment($0) }
+        END {
+            pattern = "(^|[^[:alnum:]_])table[[:space:]]+" family "[[:space:]]+" table "([^[:alnum:]_]|$)"
+            exit config_text !~ pattern
+        }
+    ' "$1"
+}
+
+config_has_flush_ruleset() {
+    awk '
+        function uncomment(s, result, i, char) {
+            result = ""
+            in_string = 0
+            escaped = 0
+            for (i = 1; i <= length(s); i++) {
+                char = substr(s, i, 1)
+                if (in_string) {
+                    if (escaped) {
+                        escaped = 0
+                    } else if (char == "\\") {
+                        escaped = 1
+                    } else if (char == "\"") {
+                        in_string = 0
+                    }
+                    result = result " "
+                } else if (char == "\"") {
+                    in_string = 1
+                    result = result " "
+                } else if (char == "#") {
+                    break
+                } else {
+                    result = result char
+                }
+            }
+            return result
+        }
+        { config_text = config_text " " uncomment($0) }
+        END {
+            pattern = "(^|[^[:alnum:]_])flush[[:space:]]+ruleset([^[:alnum:]_]|$)"
+            exit config_text !~ pattern
+        }
+    ' "$1"
+}
+
+# Preserve the main config and keep one include. The exact empty image default
+# is backed up by apply_config_file and migrated out of the main config.
 ensure_managed_include() {
-    local tmp add_line table_line
+    local tmp rc
     tmp="$(mktemp)" || return 1
-    add_line="add table $MGR_FAMILY $MGR_TABLE"
-    table_line="table $MGR_FAMILY $MGR_TABLE {"
-    mkdir -p -- "$(dirname "$NFT_CONF")" || { rm -f -- "$tmp"; return 1; }
     if [ -e "$NFT_CONF" ]; then
-        awk -v include_path="$NFT_MANAGED_CONF" -v add_line="$add_line" -v table_line="$table_line" '
+        if config_has_target_table "$NFT_CONF"; then
+            if [ -e "$NFT_MANAGED_CONF" ] || ! is_stock_default_config "$NFT_CONF"; then
+                echo "[ERROR] $NFT_CONF contains an existing $MGR_FAMILY $MGR_TABLE table that is not the recognized empty system default." >&2
+                echo "[ERROR] The file was left unchanged. Review the table before applying." >&2
+                rm -f -- "$tmp"
+                return 1
+            fi
+            awk '
+                {
+                    content = $0
+                    sub(/#.*/, "", content)
+                    if (content ~ /^[[:space:]]*$/)
+                        print $0
+                }
+            ' "$NFT_CONF" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+            if [ -s "$tmp" ]; then
+                printf '\n' >> "$tmp" || { rm -f -- "$tmp"; return 1; }
+            fi
+            printf '%s\n' "$NFT_INCLUDE_LINE" >> "$tmp" || { rm -f -- "$tmp"; return 1; }
+            echo "[INFO] Recognized and adopted the empty system default table. The original config is in the apply backup." >&2
+        elif config_has_flush_ruleset "$NFT_CONF"; then
+            echo "[ERROR] $NFT_CONF contains 'flush ruleset' outside the recognized empty system default." >&2
+            echo "[ERROR] The file was left unchanged because this would remove foreign rules at boot." >&2
+            rm -f -- "$tmp"
+            return 1
+        elif awk -v include_path="$NFT_MANAGED_CONF" '
             function trim(s) {
                 sub(/^[[:space:]]+/, "", s)
                 sub(/[[:space:]]+$/, "", s)
                 return s
             }
-            function brace_delta(s, opens, closes) {
-                opens = gsub(/\{/, "{", s)
-                closes = gsub(/\}/, "}", s)
-                return opens - closes
-            }
             {
                 line = trim($0)
-                if (line ~ /^include[[:space:]]+\"/) {
+                if (line ~ /^include[[:space:]]+"/) {
                     candidate = line
-                    sub(/^include[[:space:]]+\"/, "", candidate)
-                    sub(/\"[[:space:]]*;?[[:space:]]*(#.*)?$/, "", candidate)
+                    sub(/^include[[:space:]]+"/, "", candidate)
+                    sub(/"[[:space:]]*;?[[:space:]]*(#.*)?$/, "", candidate)
                     if (candidate == include_path) {
                         if (!include_seen) {
                             print
@@ -757,31 +865,19 @@ ensure_managed_include() {
                         next
                     }
                 }
-
-                if (line ~ /^# Generated by .*firewall_nft_manager[.]sh[[:space:]]*$/)
-                    legacy = 1
-
-                if (legacy && !skipping && line == add_line) {
-                    skipping = 1
-                    started = 0
-                    depth = 0
-                    next
-                }
-
-                if (skipping) {
-                    if (line == table_line)
-                        started = 1
-                    if (started) {
-                        depth += brace_delta($0)
-                        if (depth <= 0)
-                            skipping = 0
-                    }
-                    next
-                }
                 print
             }
-        ' "$NFT_CONF" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+        ' "$NFT_CONF" > "$tmp"; then
+            :
+        else
+            rc=$?
+            rm -f -- "$tmp"
+            return 1
+        fi
+    else
+        : > "$tmp" || { rm -f -- "$tmp"; return 1; }
     fi
+
     if ! awk -v include_path="$NFT_MANAGED_CONF" '
         function trim(s) {
             sub(/^[[:space:]]+/, "", s)
@@ -790,10 +886,10 @@ ensure_managed_include() {
         }
         {
             line = trim($0)
-            if (line ~ /^include[[:space:]]+\"/) {
+            if (line ~ /^include[[:space:]]+"/) {
                 candidate = line
-                sub(/^include[[:space:]]+\"/, "", candidate)
-                sub(/\"[[:space:]]*;?[[:space:]]*(#.*)?$/, "", candidate)
+                sub(/^include[[:space:]]+"/, "", candidate)
+                sub(/"[[:space:]]*;?[[:space:]]*(#.*)?$/, "", candidate)
                 if (candidate == include_path)
                     found = 1
             }
@@ -805,8 +901,13 @@ ensure_managed_include() {
         fi
         printf '%s\n' "$NFT_INCLUDE_LINE" >> "$tmp" || { rm -f -- "$tmp"; return 1; }
     fi
-    atomic_copy "$tmp" "$NFT_CONF"
-    local rc=$?
+
+    mkdir -p -- "$(dirname "$NFT_CONF")" || { rm -f -- "$tmp"; return 1; }
+    if atomic_copy "$tmp" "$NFT_CONF"; then
+        rc=0
+    else
+        rc=$?
+    fi
     rm -f -- "$tmp"
     return "$rc"
 }
@@ -882,9 +983,9 @@ apply_config_file() (
 
     echo "[+] Checking nftables transaction..."
     nft_cmd -c -f "$transaction" || return 1
+    ensure_managed_include || return 1
     mkdir -p -- "$(dirname "$NFT_MANAGED_CONF")" || return 1
     atomic_copy "$config" "$NFT_MANAGED_CONF" || return 1
-    ensure_managed_include || return 1
     write_nft_apply_transaction "$transaction" "$NFT_MANAGED_CONF" || return 1
     echo "[+] Applying nftables transaction..."
     runtime_dirty=1
@@ -892,6 +993,11 @@ apply_config_file() (
         # nft batches are atomic: a rejected transaction leaves the old rules intact.
         runtime_dirty=0
         echo "[ERROR] nft apply failed; restoring saved configuration." >&2
+        return 1
+    fi
+    if ! managed_rules_match; then
+        echo "[ERROR] Applied firewall rules do not match the saved port lists or contain duplicate/misordered managed rules." >&2
+        echo "[ERROR] Restoring the previous firewall configuration and active table." >&2
         return 1
     fi
     if has_cmd systemctl && ! systemctl is-enabled --quiet nftables 2>/dev/null; then
@@ -943,7 +1049,7 @@ save_ports_with_prompt() (
     write_csv_file "$file" "$ports" || return 1
     echo "[OK] Saved $label ports:"
     cat "$file"
-    read -r -p "Apply now? This updates $NFT_MANAGED_CONF, preserves $NFT_CONF, and reloads only the managed nft table. (y/n): " yn || return 1
+    read -r -p "Apply now? This updates $NFT_MANAGED_CONF and reloads only the managed nft table. The recognized empty system default is backed up and adopted. (y/n): " yn || return 1
     case "$yn" in
         y|Y) apply_changes || return 1 ;;
         *) echo "[INFO] saved but not applied yet" ;;
@@ -1397,16 +1503,74 @@ migrate_ssh_to_new_port() (
 
 # A saved list is not proof that the last firewall application completed.
 managed_rules_match() {
-    local rules live proto file
+    local rules summary tcp_count udp_count tcp_live udp_live tcp_expected udp_expected
+    local tcp_expected_count=0 udp_expected_count=0
     rules="$(nft_cmd -nn list table "$MGR_FAMILY" "$MGR_TABLE" 2>/dev/null)" || return 1
-    for proto in tcp udp; do
-        file="$TCP_FILE"
-        [ "$proto" = tcp ] || file="$UDP_FILE"
-        live="$(printf '%s\n' "$rules" \
-            | sed -n "/comment \"nftfw: accept managed $proto\"/s/.*$proto dport \(.*\) accept comment.*/\1/p" \
-            | tr -d '{} ')"
-        [ "$(csv_from_text "$live")" = "$(csv_from_file "$file")" ] || return 1
-    done
+    tcp_expected="$(csv_from_file "$TCP_FILE")" || return 1
+    udp_expected="$(csv_from_file "$UDP_FILE")" || return 1
+    if [ -n "$tcp_expected" ]; then
+        tcp_expected_count=1
+    fi
+    if [ -n "$udp_expected" ]; then
+        udp_expected_count=1
+    fi
+
+    summary="$(printf '%s\n' "$rules" | awk '
+        BEGIN { tcp_count = 0; udp_count = 0 }
+        function trim(s) {
+            sub(/^[[:space:]]+/, "", s)
+            sub(/[[:space:]]+$/, "", s)
+            return s
+        }
+        {
+            line = trim($0)
+            if (line ~ /^chain[[:space:]]+input[[:space:]]*[{]/) {
+                chains++
+                in_input = 1
+                next
+            }
+            if (!in_input)
+                next
+            if (line == "}") {
+                in_input = 0
+                next
+            }
+            if (line == "" || line ~ /^#/)
+                next
+            if (final_seen)
+                bad_order = 1
+            if (index(line, "nftfw: accept managed tcp")) {
+                tcp_count++
+                ports = line
+                sub(/^.*tcp dport[[:space:]]*/, "", ports)
+                sub(/[[:space:]]+accept[[:space:]].*$/, "", ports)
+                gsub(/[{}[:space:]]/, "", ports)
+                tcp_ports = tcp_ports (tcp_ports == "" ? "" : ",") ports
+            }
+            if (index(line, "nftfw: accept managed udp")) {
+                udp_count++
+                ports = line
+                sub(/^.*udp dport[[:space:]]*/, "", ports)
+                sub(/[[:space:]]+accept[[:space:]].*$/, "", ports)
+                gsub(/[{}[:space:]]/, "", ports)
+                udp_ports = udp_ports (udp_ports == "" ? "" : ",") ports
+            }
+            if (index(line, "nftfw: final input drop")) {
+                final_count++
+                final_seen = 1
+            }
+        }
+        END {
+            if (chains != 1 || in_input || final_count != 1 || bad_order)
+                exit 1
+            print tcp_count "|" udp_count "|" tcp_ports "|" udp_ports
+        }
+    ')" || return 1
+    IFS='|' read -r tcp_count udp_count tcp_live udp_live <<< "$summary"
+    [ "$tcp_count" -eq "$tcp_expected_count" ] || return 1
+    [ "$udp_count" -eq "$udp_expected_count" ] || return 1
+    [ "$(csv_from_text "$tcp_live")" = "$tcp_expected" ] || return 1
+    [ "$(csv_from_text "$udp_live")" = "$udp_expected" ] || return 1
     grep -Eq 'hook input priority (filter|0); policy drop;' <<< "$rules" || return 1
     grep -Fq 'comment "nftfw: log unmanaged new"' <<< "$rules" || return 1
     grep -Fq "log prefix \"$(nft_escape_string "$LOG_PREFIX_NFT")\"" <<< "$rules" || return 1
@@ -1843,7 +2007,9 @@ Usage:
 
 The manager replaces only table $MGR_FAMILY $MGR_TABLE in one transaction.
 Apply and emergency initialization preserve foreign active tables such as Docker
-and Fail2ban. The main config is preserved; the managed fragment is:
+and Fail2ban. On first Apply, the exact empty system default config is backed up
+and migrated to one managed-fragment include. Other main-config content is kept.
+The managed fragment is:
   $NFT_MANAGED_CONF
 The main config includes that fragment exactly once:
   $NFT_CONF
@@ -1882,7 +2048,7 @@ menu() {
         echo "1) Show saved ports, active table, and foreign table reference"
         echo "2) Add port(s)"
         echo "3) Remove port(s), range-aware"
-        echo "4) Apply saved ports to managed fragment (preserve main config)"
+        echo "4) Apply saved ports to managed fragment (adopt empty system default)"
         echo "5) Show full active nft ruleset"
         echo "6) Import unrestricted managed input ports into saved lists"
         echo "7) Emergency initialize: detected SSH (22/26),80,443; preserve foreign tables"
@@ -1962,7 +2128,7 @@ Usage:
   bash $SCRIPT_PATH --version
 
 Options:
-  --apply       Build $NFT_MANAGED_CONF, update the include in $NFT_CONF, and reload only the managed table.
+  --apply       Build $NFT_MANAGED_CONF, adopt the exact empty system default if present, and reload only the managed table.
   --init-safe   Detect SSH 22/26, reset TCP to SSH/80/443 and UDP to empty, apply managed table.
   --show        Show saved ports and active table/reference rules.
   --preview     Print the managed fragment used by Apply without applying it.
