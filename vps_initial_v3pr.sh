@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # VPS 自动初始化部署脚本 v3（Debian/Ubuntu）
+# 国内机器加代理！
 # 请以 root 身份执行：bash vps_initial_v3.sh
 
 set -Eeuo pipefail
